@@ -2118,6 +2118,9 @@ PROXY_PORTS = (7890, 7891, 10809, 1080, 8080, 20171)
 BROWSERS = ("firefox", "chrome", "edge", "brave", "opera", "vivaldi", "chromium")
 RETRYABLE = frozenset({"bot", "network"})
 
+# 指定画质拿不到时自动降一档，别让用户自己一档档试
+FMT_DOWNGRADE = {"2160": "1440", "1440": "1080", "1080": "720", "720": "480"}
+
 DEFAULT_CONFIG = {
     "download_dir": os.path.join(os.path.expanduser("~"), "Videos", "VideoSaver"),
     "proxy": {
@@ -6372,6 +6375,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         nm3_tried = False
         yt_relax = False
         client_gone = False
+        downgraded = False      # 画质自动降档只做一次
+        guest_tried = False     # 「带 Cookie 被拒 → 游客重试」只做一次
+        no_cookie = False
         origin_url = url   # 重试时 url 可能已被换成直链，站点判断要用原始页面地址
         try:
             for attempt in range(1, max_attempts + 1):
@@ -6380,6 +6386,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self._write("[放弃] 没有可用代理，且未允许回退直连\n")
                     break
                 cookie_path, browser = COOKIES.pick_for(host, cfg)
+                if no_cookie:
+                    cookie_path, browser = "", ""
                 cookie_desc = (os.path.basename(cookie_path) if cookie_path
                                else ("浏览器:" + browser if browser else "无"))
                 self._write("[尝试 %d/%d] 代理=%s · Cookie=%s · 站点=%s\n"
@@ -6638,6 +6646,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     max_attempts += 1   # 即使关了自动重试，也保证有这一轮换格式的机会
                     self._write("[引擎] 没有所选清晰度：去掉自定义播放器客户端，"
                                 "改用最佳音视频轨重试…\n")
+                    continue
+                # 自愈一：指定画质拿不到 → 自动降一档（1080→720→480）
+                if kind == "format" and FMT_DOWNGRADE.get(fmt) and not downgraded:
+                    downgraded = True
+                    low_fmt = FMT_DOWNGRADE[fmt]
+                    max_attempts += 1
+                    self._write("[自愈] 这条没有 %sp，自动降到 %sp 再试一次\n"
+                                % (fmt, low_fmt))
+                    fmt = low_fmt
+                    continue
+                # 自愈二：带 Cookie 被风控/过期 → 换游客身份试一次
+                # （部分站点脏 Cookie 反而更容易被拦，抖音尤其明显）
+                if kind in ("bot", "fresh_cookies", "cookie") and cookie_path and not guest_tried:
+                    guest_tried = True
+                    no_cookie = True
+                    max_attempts += 1
+                    self._write("[自愈] 带登录信息被拒，改用游客身份再试一次\n")
                     continue
                 if proxy and kind in RETRYABLE:
                     PROXIES.mark_failed(proxy)

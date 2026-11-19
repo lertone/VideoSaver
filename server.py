@@ -2116,6 +2116,97 @@ _enable_dpi_awareness()
 
 PROXY_PORTS = (7890, 7891, 10809, 1080, 8080, 20171)
 BROWSERS = ("firefox", "chrome", "edge", "brave", "opera", "vivaldi", "chromium")
+# ---------------- 追更：保存订阅、只下新的 ----------------
+SUBS_FILE = os.path.join(DATA_DIR, "subscriptions.json")
+_SUBS_LOCK = threading.Lock()
+
+
+def subs_archive_path(url):
+    """每个订阅一个记账文件，yt-dlp 靠它跳过已下载。"""
+    try:
+        h = hashlib.md5(str(url).encode("utf-8")).hexdigest()[:10]
+    except Exception:
+        h = "default"
+    d = os.path.join(DATA_DIR, "subs_archive")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, h + ".txt")
+
+
+def subs_load():
+    try:
+        with open(SUBS_FILE, "r", encoding="utf-8") as f:
+            items = (json.load(f) or {}).get("items") or []
+    except Exception:
+        return []
+    for it in items:
+        it["archive"] = subs_archive_path(it.get("url") or "")
+    return items
+
+
+def subs_save(items):
+    with _SUBS_LOCK:
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = SUBS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"items": items}, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, SUBS_FILE)
+            return True
+        except Exception:
+            return False
+
+
+def subs_list(url, limit=25, timeout=90):
+    """列出频道/播放列表最新几条，只读，不下载。返回 [(id, title)]。"""
+    cmd = [YTDLP, "--flat-playlist", "--no-warnings", "--ignore-errors",
+           "--playlist-end", str(limit), "--print", "%(id)s\t%(title)s"]
+    rt = js_runtime_arg()
+    if rt:
+        cmd[1:1] = ["--js-runtimes", rt]
+    cmd.append(url)
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                             creationflags=NO_WINDOW).stdout or ""
+    except Exception:
+        return []
+    rows = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or "\t" not in line:
+            continue
+        vid, title = line.split("\t", 1)
+        vid, title = vid.strip(), title.strip()
+        if title in ("NA", "None"):
+            title = ""          # B 站的 flat-playlist 拿不到标题，别把 NA 显示给用户
+        if vid and vid not in ("NA", "None"):
+            rows.append((vid, title))
+    return rows
+
+
+def subs_check_item(item, limit=25):
+    """检查一个订阅：返回新条目 + 更新后的条目（seen 已合并）。"""
+    url = item.get("url") or ""
+    if not url:
+        return [], item
+    rows = subs_list(url, limit)
+    seen = set(item.get("seen") or [])
+    fresh = []
+    for vid, title in rows:
+        if vid not in seen:
+            fresh.append({"id": vid, "title": title})
+    # 首次检查没有基线：把当前这批全部记下，不当作「新」
+    if not seen:
+        item = dict(item, seen=[r[0] for r in rows][:200],
+                    last_check=int(time.time()), baseline=True)
+        return [], item
+    if fresh:
+        item = dict(item, seen=(list(seen) + [f["id"] for f in fresh])[-400:],
+                    last_check=int(time.time()))
+    else:
+        item = dict(item, last_check=int(time.time()))
+    return fresh, item
+
+
 RETRYABLE = frozenset({"bot", "network"})
 
 # 指定画质拿不到时自动降一档，别让用户自己一档档试
@@ -3974,7 +4065,7 @@ def _vqq_pick_line_sync(url, proxy, cookie_path, fmt="best", fps_pref=""):
 
 def build_cmd(url, fmt, playlist, frags, cfg, proxy, cookie_path, browser,
               dtk=None, dtk_title="", fps_pref="", fmt_override=None,
-              dtk_referer="", dtk_ua=""):
+              dtk_referer="", dtk_ua="", archive=""):
     """拼 yt-dlp 命令行。dtk 非空表示 url 已经是直链（抖音/快手，走单文件模式）。"""
     cmd = [YTDLP, "-P", cfg["download_dir"], "--progress", "--newline", "--no-warnings",
            "--concurrent-fragments", str(frags), "--retries", "10",
@@ -3986,6 +4077,9 @@ def build_cmd(url, fmt, playlist, frags, cfg, proxy, cookie_path, browser,
         cmd += ["--cookies", cookie_path]
     elif browser:
         cmd += ["--cookies-from-browser", browser]
+    if archive:
+        # 追更专用：让 yt-dlp 自己记账，已下载过的直接跳过
+        cmd += ["--download-archive", archive]
     _jsrt = js_runtime_arg()
     if _jsrt:
         cmd += ["--js-runtimes", _jsrt]
@@ -4631,6 +4725,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                         q = (qs.get("q") or [""])[0]
                     return self._send_json(list_sites(q))
+                if self.path == "/api/subs":
+                    return self._send_json({"ok": True, "items": subs_load()})
                 if self.path == "/api/residue":
                     return self._send_json(scan_residue())
                 if self.path == "/api/app/check":
@@ -4739,6 +4835,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.handle_cookie_refresh()
                 if self.path == "/api/cookies/import":
                     return self.handle_cookie_import()
+                if self.path == "/api/subs":
+                    return self.handle_subs()
                 if self.path == "/api/proxy/test":
                     return self.handle_proxy_test()
                 if self.path == "/api/files/rename":
@@ -5973,6 +6071,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
             dir_history_add(str(data["add"]))
         return self._send_json({"ok": True, "items": dir_history_list()})
 
+    def handle_subs(self):
+        """追更：订阅的增删查。下载本身复用 /api/download（带 archive 记账）。"""
+        data = self._read_json()
+        act = str(data.get("action") or "").lower()
+        items = subs_load()
+
+        if act == "add":
+            url = str(data.get("url") or "").strip()
+            if not url.lower().startswith("http"):
+                return self._send_json({"ok": False,
+                                        "error": "请填完整的频道页 / 播放列表地址"}, 400)
+            if any(x.get("url") == url for x in items):
+                return self._send_json({"ok": False, "error": "这个地址已经订阅过了"}, 400)
+            if len(items) >= 40:
+                return self._send_json({"ok": False, "error": "最多 40 个订阅"}, 400)
+            items.append({"url": url,
+                          "name": str(data.get("name") or "").strip(),
+                          "seen": [], "last_check": 0, "baseline": False,
+                          "added": int(time.time())})
+            subs_save(items)
+            return self._send_json({"ok": True, "items": items})
+
+        if act == "remove":
+            try:
+                idx = int(data.get("idx"))
+                items.pop(idx)
+            except Exception:
+                return self._send_json({"ok": False, "error": "下标不对"}, 400)
+            subs_save(items)
+            return self._send_json({"ok": True, "items": items})
+
+        if act == "check":
+            try:
+                idx = int(data.get("idx"))
+                item = items[idx]
+            except Exception:
+                return self._send_json({"ok": False, "error": "下标不对"}, 400)
+            fresh, item2 = subs_check_item(item)
+            items[idx] = item2
+            subs_save(items)
+            return self._send_json({"ok": True, "fresh": fresh, "item": item2,
+                                    "first_time": bool(item2.get("baseline") and not fresh)})
+
+        return self._send_json({"ok": False, "error": "未知操作"}, 400)
+
     def handle_cookie_import(self):
         """从浏览器直接读 Cookie（走 CDP，浏览器自己解密）。"""
         data = self._read_json()
@@ -6285,6 +6428,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             url = expanded
             rearranged = True
         fmt = data.get("format", "best")
+        archive = str(data.get("archive") or "").strip()   # 追更：让引擎自己跳过已下载
         fps_pref = str(data.get("fps_pref") or "")
         playlist = bool(data.get("playlist", False))
         if not url:
@@ -6529,7 +6673,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     cmd = build_cmd(url, fmt, playlist, frags, cfg_use, proxy,
                                     cookie_path, browser, dtk, dtk_title,
                                     fps_pref=fps_pref, fmt_override=fmt_override,
-                                    dtk_referer=dtk_referer, dtk_ua=dtk_ua)
+                                    dtk_referer=dtk_referer, dtk_ua=dtk_ua,
+                                    archive=archive)
                 except Exception as e:
                     self._write("[配置错误] %s\n" % e)
                     break

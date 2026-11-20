@@ -2300,6 +2300,8 @@
   <div class="aihead">
     <b>嗅探浏览器</b><span class="hint" id="sniffHost" style="margin:0"></span>
     <span style="flex:1"></span>
+    <button class="iconbtn" id="sniffSaveCk" style="padding:3px 8px"
+            title="把这个窗口里登录好的账号保存下来，以后下载自动带上">保存登录态</button>
     <button class="iconbtn" id="sniffClear" style="padding:3px 8px">清空</button>
     <button class="iconbtn" id="sniffClose" style="padding:3px 8px">×</button>
   </div>
@@ -7291,7 +7293,29 @@ COMPOSE_ENV_FILES=.env docker compose -p dtk -f docker/compose.yml up -d --wait 
       else { clearInterval(timer); timer = 0; }
     };
     $("sniffClose").onclick = () => { d.classList.remove("show"); clearInterval(timer); timer = 0; };
-    $("sniffClear").onclick = async () => {
+    /* 把嗅探窗口里的登录态存成 cookies/*.txt —— 窗口是独立 profile，浏览器自己解密 */
+  const ckSaveBtn = $("sniffSaveCk");
+  if (ckSaveBtn) {
+    ckSaveBtn.onclick = async () => {
+      ckSaveBtn.disabled = true;
+      ckSaveBtn.textContent = "保存中…";
+      try {
+        const j = await api("/api/sniff/save-cookies", {});
+        say(j.message || (j.ok ? "已保存登录态" : "保存失败"), j.ok ? "ok" : "bad");
+        if (j.ok) {
+          try { await loadCookies(""); } catch (e) {}
+          toast("登录态已保存，以后下载会自动带上", "ok");
+        }
+      } catch (e) {
+        say("保存失败：" + e, "bad");
+      } finally {
+        ckSaveBtn.disabled = false;
+        ckSaveBtn.textContent = "保存登录态";
+      }
+    };
+  }
+
+  $("sniffClear").onclick = async () => {
       try { await api("/api/sniff/clear", {}); } catch (e) {}
       refresh();
     };

@@ -1380,6 +1380,13 @@ def _site_of(domain):
 
 
 def _write_netscape(path, cookies):
+    # 覆盖前留一份 .bak：用户可能手工导入过更好的登录态，别一声不响就换掉
+    try:
+        if os.path.isfile(path):
+            import shutil as _sh
+            _sh.copy2(path, path + ".bak")
+    except Exception:
+        pass
     lines = ["# Netscape HTTP Cookie File",
              "# 由 VideoSaver 从浏览器导入，%s" % time.strftime("%Y-%m-%d %H:%M"),
              ""]
@@ -1404,6 +1411,76 @@ def _write_netscape(path, cookies):
                      % (prefix, dom, flag, c.get("path") or "/", secure, exp, name, value))
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
+
+
+def save_sniff_cookies():
+    """把嗅探窗口里的登录态导出成 cookies/<站点>.txt。
+
+    嗅探窗口本来就是独立 profile 的 Edge、且开了调试端口，所以让浏览器自己解密
+    就能拿到明文——不受 Chrome 136+ 对「日常配置」的限制，也不用碰用户自己的浏览器。
+    用户在窗口里扫码或输密码都行，登录完点一下保存即可。
+    """
+    proc = _SNIFF.get("proc")
+    port = _SNIFF.get("port")
+    if proc is None or proc.poll() is not None or not port:
+        return False, "嗅探窗口没在运行，先点「打开浏览器」并完成登录", {}
+    page = None
+    for t in _cdp_targets(port):
+        if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+            page = t
+            break
+    if not page:
+        return False, "连不上嗅探窗口（可能刚被关掉），重开一次再试", {}
+
+    ws = None
+    try:
+        from websocket import create_connection
+        ws = create_connection(page["webSocketDebuggerUrl"], timeout=20,
+                               suppress_origin=True)
+        _cdp_call(ws, 1, "Network.enable", {}, wait=3)
+        msg = _cdp_call(ws, 2, "Network.getAllCookies", {}, wait=8)
+        cookies = ((msg or {}).get("result") or {}).get("cookies") or []
+        if not cookies:
+            return False, "窗口里还没有 Cookie，先把登录做完再点保存", {}
+
+        groups = {}
+        for c in cookies:
+            site = _site_of(c.get("domain"))
+            if site:
+                groups.setdefault(site, []).append(c)
+        if not groups:
+            # 认不出站点时，把当前页面域名也存一份，别让用户白登录一场
+            host = ""
+            try:
+                host = urllib.parse.urlsplit(_SNIFF.get("page") or "").hostname or ""
+            except Exception:
+                host = ""
+            if host:
+                key = host.replace("www.", "").split(".")[-2:]
+                site = ".".join(key) if len(key) == 2 else host
+                for c in cookies:
+                    d = str(c.get("domain") or "").lstrip(".").lower()
+                    if d.endswith(host) or host.endswith(d):
+                        groups.setdefault(site, []).append(c)
+        if not groups:
+            return False, "有 %d 条 Cookie，但没认出属于哪个站点" % len(cookies), {}
+
+        os.makedirs(COOKIE_DIR, exist_ok=True)
+        written = {}
+        for site, items in groups.items():
+            _write_netscape(os.path.join(COOKIE_DIR, site + ".txt"), items)
+            written[site] = len(items)
+        detail = "、".join("%s %d 条" % (k, v) for k, v in
+                          sorted(written.items(), key=lambda x: -x[1]))
+        return True, "已保存登录态：%s" % detail, written
+    except Exception as e:
+        return False, "保存失败：%s" % str(e)[:140], {}
+    finally:
+        try:
+            if ws is not None:
+                ws.close()
+        except Exception:
+            pass
 
 
 def import_cookies_via_cdp(kind="chrome", timeout=30):
@@ -4776,6 +4853,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.handle_file_save_as()
                 if self.path == "/api/sniff/open":
                     return self.handle_sniff_open()
+                if self.path == "/api/sniff/save-cookies":
+                    ok, msg, detail = save_sniff_cookies()
+                    if ok:
+                        _SNIFF["cookies"] = sum(detail.values())
+                        _SNIFF["cookie_mode"] = "已保存登录态"
+                        print("[嗅探] " + msg, flush=True)
+                    return self._send_json({"ok": ok, "message": msg, "sites": detail})
                 if self.path == "/api/sniff/list":
                     items = sorted(_SNIFF["items"].values(), key=lambda x: -x["ts"])
                     return self._send_json({"ok": True, "page": _SNIFF["page"],

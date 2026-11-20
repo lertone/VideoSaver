@@ -2545,6 +2545,15 @@
         <div class="field">
           <label>频道 / 播放列表地址</label>
           <input type="text" id="subsUrl" placeholder="如 https://space.bilibili.com/123456/video" />
+          <details style="margin-top:6px">
+            <summary style="cursor:pointer;font-size:11.5px;color:var(--muted)">怎么拿到这个地址？点开看步骤</summary>
+            <div class="note" style="margin-top:6px;line-height:1.9">
+              <b>B 站</b>：随便打开这个 UP 主的一个视频 → 点标题下方的<b>头像或名字</b> → 进入他的主页后点<b>「投稿」</b>
+              → 这时地址栏会变成 <code>https://space.bilibili.com/数字/video</code>，复制整条。<br>
+              <b>注意</b>：单个视频的链接（<code>BV...</code>）、手机分享出来的 <code>b23.tv</code> 短链都<b>不行</b>，它们只能解析到一个视频，订阅后永远不会有更新。<br>
+              <b>YouTube</b>：点频道名进频道页，复制地址栏（<code>youtube.com/@名字</code>）。
+            </div>
+          </details>
         </div>
         <div class="field">
           <label>备注名（可选）</label>

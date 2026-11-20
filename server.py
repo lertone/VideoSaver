@@ -2187,6 +2187,35 @@ def subs_list(url, limit=25, timeout=90):
     return rows
 
 
+def subs_resolve_owner(url):
+    """把单个视频链接反查成作者主页，省得用户自己去找「视频列表」地址。
+
+    B 站的 uploader_id 就是 UID，拼 space.bilibili.com/<uid>/video 即可；
+    其它站点优先用 channel_url / uploader_url。
+    """
+    cmd = [YTDLP, "--no-warnings", "--skip-download",
+           "--print", "%(uploader_id)s\t%(channel_url)s\t%(uploader_url)s", url]
+    rt = js_runtime_arg()
+    if rt:
+        cmd[1:1] = ["--js-runtimes", rt]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=45,
+                             creationflags=NO_WINDOW).stdout or ""
+    except Exception:
+        return ""
+    lines = [x for x in out.strip().splitlines() if x.strip()]
+    if not lines:
+        return ""
+    parts = (lines[-1].split("\t") + ["", "", ""])[:3]
+    uid, ch, up = (x.strip() for x in parts)
+    for c in (ch, up):
+        if c.startswith("http") and "space.bilibili.com" not in c:
+            return c
+    if uid.isdigit():
+        return "https://space.bilibili.com/%s/video" % uid
+    return ch if ch.startswith("http") else ""
+
+
 def subs_check_item(item, limit=25):
     """检查一个订阅：返回新条目 + 更新后的条目（seen 已合并）。"""
     url = item.get("url") or ""
@@ -3292,12 +3321,17 @@ class ProxySelector:
         return ok
 
     def detect(self, refresh=False):
+        # 结果只缓存 30 秒：代理软件随时可能被开/关，缓存太久会让「明明开了代理
+        # 却一直直连」这种问题反复出现
+        now = time.monotonic()
         with self._lock:
-            if self._detected is not None and not refresh:
+            if (self._detected is not None and not refresh
+                    and now - getattr(self, "_detected_at", 0.0) < 30):
                 return list(self._detected)
         found = ["http://127.0.0.1:%d" % p for p in PROXY_PORTS if _port_open(p)]
         with self._lock:
             self._detected = found
+            self._detected_at = now
         return list(found)
 
     def candidates(self, cfg):
@@ -3330,6 +3364,18 @@ class ProxySelector:
         cands = self.candidates(cfg)
         avail = [u for u in cands
                  if self._cooldown.get(u, 0) <= now and self._alive_ok(u)]
+        if not avail:
+            # detect() 会把第一次探测的结果缓存住。如果软件启动时代理还没开，
+            # 缓存就是空的，之后用户开了代理也永远挑不到——症状是「明明开了代理
+            # 还是直连、GitHub 一直 SSL 中断」。这里空结果时强制重探一次。
+            try:
+                if (cfg.get("proxy") or {}).get("mode", "auto") == "auto":
+                    self.detect(refresh=True)
+                    cands = self.candidates(cfg)
+                    avail = [u for u in cands
+                             if self._cooldown.get(u, 0) <= now and self._alive_ok(u)]
+            except Exception:
+                pass
         if not avail:
             return None
         strategy = cfg.get("proxy", {}).get("strategy", "sticky")
@@ -6107,8 +6153,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                           "last_check": int(time.time()), "baseline": True,
                           "added": int(time.time())})
             subs_save(items)
-            note = ("只解析到 %d 条，如果你填的是单个视频，"
-                    "请改用频道页地址" % len(probe)) if len(probe) <= 1 else ""
+            note = ""
+            if len(probe) <= 1:
+                # 多半是把单个视频链接填进来了：自动反查作者主页，别让用户自己找
+                owner = subs_resolve_owner(url)
+                if owner and owner != url:
+                    probe2 = subs_list(owner, limit=5, timeout=35)
+                    if len(probe2) > len(probe):
+                        url = owner
+                        probe = probe2
+                        items[-1] = dict(items[-1], url=url,
+                                         seen=[r[0] for r in probe][:200],
+                                         auto_fixed=True)
+                        subs_save(items)
+                        note = "已自动改成作者主页：" + url
+                if not note:
+                    note = ("只解析到 %d 条。如果你想追某个 UP 主，"
+                            "应该填他的「视频列表」页（space.bilibili.com/数字/video），"
+                            "不是单个视频链接" % len(probe))
             return self._send_json({"ok": True, "items": items, "note": note})
 
         if act == "remove":

@@ -1029,8 +1029,23 @@ def _allow_foreground():
         pass
 
 
+def _exe_running(exe_name):
+    """这个 exe 现在有没有在跑（用于避开「会被已有实例接管」的浏览器）。"""
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + exe_name, "/NH"],
+                             capture_output=True, text=True, timeout=8,
+                             creationflags=NO_WINDOW).stdout or ""
+        return exe_name.lower() in out.lower()
+    except Exception:
+        return False
+
+
 def _find_chromium():
-    """按 Edge → Chrome → Brave → Chromium 找可挂 CDP 的浏览器。"""
+    """按 Edge → Chrome → Brave → Chromium 找可挂 CDP 的浏览器。
+
+    优先返回「当前没在运行」的那个：Chromium 系在已有同类实例时会把自己的窗口
+    转交给它，`--remote-debugging-port` 就不生效了——这正是「窗口开了却说没运行」的根因。
+    """
     local = os.environ.get("LOCALAPPDATA") or ""
     cands = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -1041,9 +1056,12 @@ def _find_chromium():
         os.path.join(local, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
         r"C:\Program Files\Chromium\Application\chrome.exe",
     ]
-    for p in cands:
-        if p and os.path.isfile(p):
+    found = [p for p in cands if p and os.path.isfile(p)]
+    for p in found:
+        if not _exe_running(os.path.basename(p)):
             return p
+    if found:
+        return found[0]
     if IS_MAC:
         cands += [
             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -1072,9 +1090,9 @@ def _free_port():
         return sk.getsockname()[1]
 
 
-def _cdp_targets(port):
+def _cdp_targets(port, timeout=2):
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/json" % port, timeout=2) as r:
+        with urllib.request.urlopen("http://127.0.0.1:%d/json" % port, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8", "replace"))
     except Exception:
         return []
@@ -1413,6 +1431,37 @@ def _write_netscape(path, cookies):
         f.write("\n".join(lines) + "\n")
 
 
+def _sniff_live_port():
+    """找出嗅探窗口的调试端口，不依赖内存状态。
+
+    两种情况会让 _SNIFF 失真：
+    1) 软件重启过，内存里的 port 没了，但浏览器窗口还开着；
+    2) Chromium 的启动进程把请求转交给已有实例后立刻退出，proc.poll() 看起来「已结束」。
+    浏览器自己会在 profile 里写 DevToolsActivePort（第一行就是端口），用它最可靠。
+    """
+    p = _SNIFF.get("port")
+    bases = []
+    try:
+        for name in os.listdir(DATA_DIR):
+            if name.startswith("sniff_"):
+                bases.append(os.path.join(DATA_DIR, name))
+    except Exception:
+        pass
+    bases.append(os.path.join(tempfile.gettempdir(), "VideoSaver_sniff"))
+    for base in bases:
+        f = os.path.join(base, "DevToolsActivePort")
+        if not os.path.isfile(f):
+            continue
+        try:
+            with open(f, "r", encoding="utf-8") as fh:
+                port = int((fh.readline() or "").strip())
+        except Exception:
+            continue
+        if port and _cdp_targets(port, timeout=1.2):
+            return port
+    return p if p and _cdp_targets(p, timeout=1.2) else 0
+
+
 def save_sniff_cookies():
     """把嗅探窗口里的登录态导出成 cookies/<站点>.txt。
 
@@ -1420,10 +1469,10 @@ def save_sniff_cookies():
     就能拿到明文——不受 Chrome 136+ 对「日常配置」的限制，也不用碰用户自己的浏览器。
     用户在窗口里扫码或输密码都行，登录完点一下保存即可。
     """
-    proc = _SNIFF.get("proc")
-    port = _SNIFF.get("port")
-    if proc is None or proc.poll() is not None or not port:
-        return False, "嗅探窗口没在运行，先点「打开浏览器」并完成登录", {}
+    port = _sniff_live_port()
+    if not port:
+        return False, ("没找到正在运行的嗅探窗口。请点嗅探面板上的「打开浏览器」，"
+                       "在弹出的窗口里登录，登录完成后再点这里"), {}
     page = None
     for t in _cdp_targets(port):
         if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
@@ -1653,7 +1702,21 @@ def _sniff_open(url):
             pass
     _kill_stale_sniffer()      # 连上次残留的、占着配置目录的实例一起清掉
     port = _free_port()
-    profile = os.path.join(DATA_DIR, "sniff_profile")
+    # profile 必须按浏览器分目录：Chrome 打开 Edge 建的 profile 会直接崩
+    # （crashpad "Settings version is not 1"，退出码 21），端口自然起不来。
+    _b = os.path.basename(edge).lower()
+    if "chrome" in _b:
+        _tag = "chrome"
+    elif "brave" in _b:
+        _tag = "brave"
+    elif "chromium" in _b:
+        _tag = "chromium"
+    else:
+        _tag = "edge"
+    profile = os.path.join(DATA_DIR, "sniff_" + _tag)
+    _legacy = os.path.join(DATA_DIR, "sniff_profile")
+    if _tag == "edge" and not os.path.isdir(profile) and os.path.isdir(_legacy):
+        profile = _legacy        # 老目录是 Edge 时代建的，沿用，别让用户重新登录
     try:
         os.makedirs(profile, exist_ok=True)
     except Exception:
@@ -1672,6 +1735,34 @@ def _sniff_open(url):
             creationflags=NO_WINDOW)
     except Exception as e:
         return False, "Edge 启动失败：%s" % str(e)[:140]
+
+    # 关键：等调试端口真的起来。Chromium 在「已有同类实例在跑」时会把请求转交给
+    # 它、自己立刻退出，subprocess 不报错，用户看到的是窗口开了但后面保存说没运行。
+    ready = False
+    for _ in range(24):
+        time.sleep(0.5)
+        if _cdp_targets(port, timeout=0.8):
+            ready = True
+            break
+    if not ready:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+        why = ""
+        try:
+            # 端口没监听时，浏览器通常已经退出；退出码能区分「被接管」和「被拦」
+            rc = proc.poll()
+            if rc not in (None, 0):
+                why = "（启动器返回码 %s）" % rc
+        except Exception:
+            pass
+        return False, ("浏览器窗口可能起来了，但调试端口没监听%s。"
+                       "最常见的原因是：你本来就开着一个 Edge，新窗口被它接管了——"
+                       "请把这个 Edge 完全退出（含托盘和后台进程）再试；"
+                       "或者装个 Chrome，程序会优先用它，两边互不干扰。" % why)
+
     _SNIFF.update({"proc": proc, "error": "", "page": url, "cookies": 0, "cookie_mode": "",
                    "port": port})
     _SNIFF["items"].clear()

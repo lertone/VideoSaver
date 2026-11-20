@@ -2090,7 +2090,6 @@
         <div class="actions">
           <button class="btn primary" id="goBtn">开始保存</button>
           <button class="btn ghost" id="stopBtn">停止</button>
-          <button class="btn ghost" id="subsBtn" title="检查订阅的频道，只下新的">追更</button>
         </div>
         <div class="msg" id="msg">准备好了，粘贴链接后点「开始保存」。</div>
         <div style="margin-top:auto;padding-top:8px;border-top:1px dashed var(--line);color:var(--muted);font-size:10.5px;line-height:1.65">
@@ -2534,37 +2533,6 @@
           <button class="iconbtn" id="fbRetry" hidden>立即重试</button>
           <a id="fbIssue" href="https://github.com/lertone/VideoSaver/issues/new" target="_blank" rel="noopener">去 GitHub 提 Issue</a>
         </div>
-      </div>
-
-      <div class="group">
-        <h3>追更订阅</h3>
-        <div class="note" style="color:var(--muted);font-size:11.5px;line-height:1.8;margin-bottom:10px">
-          存一个频道页或播放列表地址，点下载页的「追更」就会检查更新、只下新的。
-          首次检查只记录基线，不会把历史视频当成新的。
-        </div>
-        <div class="field">
-          <label>频道 / 播放列表地址</label>
-          <input type="text" id="subsUrl" placeholder="如 https://space.bilibili.com/123456/video" />
-          <details style="margin-top:6px">
-            <summary style="cursor:pointer;font-size:11.5px;color:var(--muted)">怎么拿到这个地址？点开看步骤</summary>
-            <div class="note" style="margin-top:6px;line-height:1.9">
-              <b>B 站</b>：随便打开这个 UP 主的一个视频 → 点标题下方的<b>头像或名字</b> → 进入他的主页后点<b>「投稿」</b>
-              → 这时地址栏会变成 <code>https://space.bilibili.com/数字/video</code>，复制整条。<br>
-              <b>注意</b>：单个视频的链接（<code>BV...</code>）、手机分享出来的 <code>b23.tv</code> 短链都<b>不行</b>，它们只能解析到一个视频，订阅后永远不会有更新。<br>
-              <b>YouTube</b>：点频道名进频道页，复制地址栏（<code>youtube.com/@名字</code>）。
-            </div>
-          </details>
-        </div>
-        <div class="field">
-          <label>备注名（可选）</label>
-          <input type="text" id="subsName" placeholder="留空就用地址显示" />
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-          <button class="iconbtn" id="subsAddBtn">添加订阅</button>
-          <button class="iconbtn" id="subsRefreshBtn">刷新列表</button>
-        </div>
-        <div class="statusline" id="subsStatus"></div>
-        <div id="subsList" style="margin-top:8px;display:flex;flex-direction:column;gap:6px"></div>
       </div>
 
       <div class="group">
@@ -4941,8 +4909,7 @@ COMPOSE_ENV_FILES=.env docker compose -p dtk -f docker/compose.yml up -d --wait 
         body: JSON.stringify({
           url: job.url, format: chosenFmt, fps_pref: chosenFps,
           playlist: $("playlist").checked,
-          concurrency: parseInt($("speed").value, 10) || 8,
-          archive: job.archive || ""
+          concurrency: parseInt($("speed").value, 10) || 8
         }),
         signal: ac.signal
       });
@@ -5357,106 +5324,6 @@ COMPOSE_ENV_FILES=.env docker compose -p dtk -f docker/compose.yml up -d --wait 
     paintCover();
   });
   $("openDirBtn").onclick = () => revealFile("");
-  /* ---- 追更：检查订阅 → 只下新的 ---- */
-  async function loadSubs() {
-    const box = $("subsList"), st = $("subsStatus");
-    if (!box || !st) return;
-    let items = [];
-    try {
-      const j = await api("/api/subs");
-      items = j.items || [];
-    } catch (e) {
-      st.textContent = "读取订阅失败：" + e; st.className = "statusline bad"; return;
-    }
-    if (!items.length) {
-      box.innerHTML = '<div class="note" style="color:var(--muted);font-size:11px">还没有订阅</div>';
-      st.textContent = ""; st.className = "statusline";
-      return;
-    }
-    box.innerHTML = "";
-    items.forEach((it, i) => {
-      const row = document.createElement("div");
-      row.style.cssText = "display:flex;align-items:center;gap:8px;font-size:11.5px;" +
-        "padding:6px 8px;border:1px solid var(--line);border-radius:8px";
-      const last = it.last_check ? new Date(it.last_check * 1000).toLocaleString() : "从未检查";
-      const nm = document.createElement("span");
-      nm.style.cssText = "flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
-      nm.title = it.url || "";
-      nm.textContent = it.name || it.url || "";
-      const tm = document.createElement("span");
-      tm.style.cssText = "color:var(--muted);font-size:10.5px";
-      tm.textContent = last;
-      const del = document.createElement("button");
-      del.className = "iconbtn"; del.textContent = "删";
-      del.style.cssText = "padding:2px 8px";
-      del.onclick = async () => {
-        try { await api("/api/subs", { action: "remove", idx: i }); } catch (e) {}
-        loadSubs();
-      };
-      row.append(nm, tm, del);
-      box.appendChild(row);
-    });
-    st.textContent = "共 " + items.length + " 个订阅";
-    st.className = "statusline";
-  }
-
-  $("subsAddBtn").onclick = async () => {
-    const url = $("subsUrl").value.trim();
-    const st = $("subsStatus");
-    const btn = $("subsAddBtn");
-    if (!url) { st.textContent = "先填地址"; st.className = "statusline bad"; return; }
-    // 添加时会先跑一次解析（几秒到半分钟），期间把按钮锁住，避免连点
-    st.textContent = "正在校验这个地址能不能订阅…"; st.className = "statusline busy";
-    btn.disabled = true;
-    try {
-      const j = await api("/api/subs", { action: "add", url, name: $("subsName").value.trim() });
-      if (!j.ok) {
-        // 解析不到内容通常是填成了单个视频链接，把原因原样显示出来
-        st.textContent = j.error || "添加失败"; st.className = "statusline bad"; return;
-      }
-      $("subsUrl").value = ""; $("subsName").value = "";
-      st.textContent = j.note || "已添加，并记下当前这批作为基线";
-      st.className = "statusline " + (j.note ? "busy" : "ok");
-      loadSubs();
-    } catch (e) {
-      st.textContent = "添加失败：" + e; st.className = "statusline bad";
-    } finally {
-      btn.disabled = false;
-    }
-  };
-  $("subsRefreshBtn").onclick = loadSubs;
-
-  async function runSubs() {
-    let items = [];
-    try { items = (await api("/api/subs")).items || []; }
-    catch (e) { toast("读不到订阅列表", "bad"); return; }
-    if (!items.length) {
-      say("还没有订阅。设置 → 追更订阅 里加一个频道页地址，再来点这里。", "warn");
-      openDrawer(true);
-      loadSubs();
-      return;
-    }
-    say("正在检查 " + items.length + " 个订阅…", "");
-    let started = 0;
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i], label = it.name || it.url;
-      let r;
-      try { r = await api("/api/subs", { action: "check", idx: i }); }
-      catch (e) { say("  " + label + "：检查失败（" + e + "）", "bad"); continue; }
-      if (!r.ok) { say("  " + label + "：" + (r.error || "检查失败"), "bad"); continue; }
-      if (r.first_time) { say("  " + label + "：首次检查，已记下基线，下次开始只报新的", ""); continue; }
-      const fresh = r.fresh || [];
-      if (!fresh.length) { say("  " + label + "：没有更新", ""); continue; }
-      say("  " + label + "：发现 " + fresh.length + " 个新的，开始下载", "ok");
-      fresh.slice(0, 12).forEach(f => say("    · " + (f.title || f.id), "c-dim"));
-      await runOneJob({ url: it.url, archive: r.item.archive || it.archive || "" }, 1);
-      started += 1;
-    }
-    loadSubs();
-    say(started ? "追更完成，已处理 " + started + " 个有更新的订阅。" : "追更检查完成，没有新的内容。", "");
-  }
-  $("subsBtn").onclick = runSubs;
-
   $("clearBtn").onclick = () => {
     logEl.textContent = "等待开始…"; setPTask("");
     // 进度条一起走：先褪色（绿/红 → 中性），再缩回 0，看着才像「清零」而不是「消失」

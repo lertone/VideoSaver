@@ -78,16 +78,14 @@ FEEDBACK_RETRY_SECONDS = 120
 # ---------------------------------------------------------------------------
 APP_NAME = "VideoSaver"
 APP_TITLE = "VideoSaver"
-APP_VERSION = "1.5.15"
+APP_VERSION = "1.5.14"
 APP_DATE = "2026-11-20"
 
 CHANGELOG = [
-    {"v": "1.5.15", "date": "2026-11-20",
-     "items": [("新增", "一键追更：设置里存一个频道或播放列表地址，下载页点「追更」就检查更新、只下新的（引擎自己记账，不会重复下）。首次检查只记基线。"),
-               ("新增", "失败自愈：选 1080 但这条最高只有 720 时，自动降一档重试并写明；带登录信息被风控时，改用游客身份再试一次。"),
-               ("修复", "B 站订阅列表拿不到标题时显示 NA 的问题。")]},
     {"v": "1.5.14", "date": "2026-11-20",
-     "items": [("修复", "画质低的关键原因：传给 yt-dlp 的 JS 运行时参数格式错了（应该是 node:路径，之前只给了路径），它把「C:」当成运行时名直接忽略。等于 Node 从来没生效过，YouTube 的签名挑战没解，格式被砍到只剩低清。"),
+     "items": [("新增", "失败自愈：选了 1080 但这条最高只有 720 时自动降一档重试；带登录信息被风控时改用游客身份再试一次。"),
+               ("修复", "代理探测结果被永久缓存——启动时代理没开，之后开了也一直走直连（GitHub 更新报 SSL 中断就是这个原因）。"),
+               ("修复", "画质低的关键原因：传给 yt-dlp 的 JS 运行时参数格式错了（应该是 node:路径，之前只给了路径），它把「C:」当成运行时名直接忽略。等于 Node 从来没生效过，YouTube 的签名挑战没解，格式被砍到只剩低清。"),
                ("修复", "太阳主题下版本号的标题是白字（写死的），白底上看不见；顺便把次要文字的灰色调深一档。"),
                ("修复", "点「清空」后，进度条停在原来的位置还在显示绿色/红色，只有日志文字被清了。"),
                ("新增", "清空进度时进度条会先褪色、再缩回 0，不再是「啪」一下消失。"),
@@ -2120,126 +2118,6 @@ _enable_dpi_awareness()
 
 PROXY_PORTS = (7890, 7891, 10809, 1080, 8080, 20171)
 BROWSERS = ("firefox", "chrome", "edge", "brave", "opera", "vivaldi", "chromium")
-# ---------------- 追更：保存订阅、只下新的 ----------------
-SUBS_FILE = os.path.join(DATA_DIR, "subscriptions.json")
-_SUBS_LOCK = threading.Lock()
-
-
-def subs_archive_path(url):
-    """每个订阅一个记账文件，yt-dlp 靠它跳过已下载。"""
-    try:
-        h = hashlib.md5(str(url).encode("utf-8")).hexdigest()[:10]
-    except Exception:
-        h = "default"
-    d = os.path.join(DATA_DIR, "subs_archive")
-    os.makedirs(d, exist_ok=True)
-    return os.path.join(d, h + ".txt")
-
-
-def subs_load():
-    try:
-        with open(SUBS_FILE, "r", encoding="utf-8") as f:
-            items = (json.load(f) or {}).get("items") or []
-    except Exception:
-        return []
-    for it in items:
-        it["archive"] = subs_archive_path(it.get("url") or "")
-    return items
-
-
-def subs_save(items):
-    with _SUBS_LOCK:
-        try:
-            os.makedirs(DATA_DIR, exist_ok=True)
-            tmp = SUBS_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"items": items}, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, SUBS_FILE)
-            return True
-        except Exception:
-            return False
-
-
-def subs_list(url, limit=25, timeout=90):
-    """列出频道/播放列表最新几条，只读，不下载。返回 [(id, title)]。"""
-    cmd = [YTDLP, "--flat-playlist", "--no-warnings", "--ignore-errors",
-           "--playlist-end", str(limit), "--print", "%(id)s\t%(title)s"]
-    rt = js_runtime_arg()
-    if rt:
-        cmd[1:1] = ["--js-runtimes", rt]
-    cmd.append(url)
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                             creationflags=NO_WINDOW).stdout or ""
-    except Exception:
-        return []
-    rows = []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line or "\t" not in line:
-            continue
-        vid, title = line.split("\t", 1)
-        vid, title = vid.strip(), title.strip()
-        if title in ("NA", "None"):
-            title = ""          # B 站的 flat-playlist 拿不到标题，别把 NA 显示给用户
-        if vid and vid not in ("NA", "None"):
-            rows.append((vid, title))
-    return rows
-
-
-def subs_resolve_owner(url):
-    """把单个视频链接反查成作者主页，省得用户自己去找「视频列表」地址。
-
-    B 站的 uploader_id 就是 UID，拼 space.bilibili.com/<uid>/video 即可；
-    其它站点优先用 channel_url / uploader_url。
-    """
-    cmd = [YTDLP, "--no-warnings", "--skip-download",
-           "--print", "%(uploader_id)s\t%(channel_url)s\t%(uploader_url)s", url]
-    rt = js_runtime_arg()
-    if rt:
-        cmd[1:1] = ["--js-runtimes", rt]
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=45,
-                             creationflags=NO_WINDOW).stdout or ""
-    except Exception:
-        return ""
-    lines = [x for x in out.strip().splitlines() if x.strip()]
-    if not lines:
-        return ""
-    parts = (lines[-1].split("\t") + ["", "", ""])[:3]
-    uid, ch, up = (x.strip() for x in parts)
-    for c in (ch, up):
-        if c.startswith("http") and "space.bilibili.com" not in c:
-            return c
-    if uid.isdigit():
-        return "https://space.bilibili.com/%s/video" % uid
-    return ch if ch.startswith("http") else ""
-
-
-def subs_check_item(item, limit=25):
-    """检查一个订阅：返回新条目 + 更新后的条目（seen 已合并）。"""
-    url = item.get("url") or ""
-    if not url:
-        return [], item
-    rows = subs_list(url, limit)
-    seen = set(item.get("seen") or [])
-    fresh = []
-    for vid, title in rows:
-        if vid not in seen:
-            fresh.append({"id": vid, "title": title})
-    # 首次检查没有基线：把当前这批全部记下，不当作「新」
-    if not seen:
-        item = dict(item, seen=[r[0] for r in rows][:200],
-                    last_check=int(time.time()), baseline=True)
-        return [], item
-    if fresh:
-        item = dict(item, seen=(list(seen) + [f["id"] for f in fresh])[-400:],
-                    last_check=int(time.time()))
-    else:
-        item = dict(item, last_check=int(time.time()))
-    return fresh, item
-
-
 RETRYABLE = frozenset({"bot", "network"})
 
 # 指定画质拿不到时自动降一档，别让用户自己一档档试
@@ -4115,7 +3993,7 @@ def _vqq_pick_line_sync(url, proxy, cookie_path, fmt="best", fps_pref=""):
 
 def build_cmd(url, fmt, playlist, frags, cfg, proxy, cookie_path, browser,
               dtk=None, dtk_title="", fps_pref="", fmt_override=None,
-              dtk_referer="", dtk_ua="", archive=""):
+              dtk_referer="", dtk_ua=""):
     """拼 yt-dlp 命令行。dtk 非空表示 url 已经是直链（抖音/快手，走单文件模式）。"""
     cmd = [YTDLP, "-P", cfg["download_dir"], "--progress", "--newline", "--no-warnings",
            "--concurrent-fragments", str(frags), "--retries", "10",
@@ -4127,9 +4005,6 @@ def build_cmd(url, fmt, playlist, frags, cfg, proxy, cookie_path, browser,
         cmd += ["--cookies", cookie_path]
     elif browser:
         cmd += ["--cookies-from-browser", browser]
-    if archive:
-        # 追更专用：让 yt-dlp 自己记账，已下载过的直接跳过
-        cmd += ["--download-archive", archive]
     _jsrt = js_runtime_arg()
     if _jsrt:
         cmd += ["--js-runtimes", _jsrt]
@@ -4775,8 +4650,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                         q = (qs.get("q") or [""])[0]
                     return self._send_json(list_sites(q))
-                if self.path == "/api/subs":
-                    return self._send_json({"ok": True, "items": subs_load()})
                 if self.path == "/api/residue":
                     return self._send_json(scan_residue())
                 if self.path == "/api/app/check":
@@ -4885,8 +4758,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.handle_cookie_refresh()
                 if self.path == "/api/cookies/import":
                     return self.handle_cookie_import()
-                if self.path == "/api/subs":
-                    return self.handle_subs()
                 if self.path == "/api/proxy/test":
                     return self.handle_proxy_test()
                 if self.path == "/api/files/rename":
@@ -6121,81 +5992,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             dir_history_add(str(data["add"]))
         return self._send_json({"ok": True, "items": dir_history_list()})
 
-    def handle_subs(self):
-        """追更：订阅的增删查。下载本身复用 /api/download（带 archive 记账）。"""
-        data = self._read_json()
-        act = str(data.get("action") or "").lower()
-        items = subs_load()
-
-        if act == "add":
-            url = str(data.get("url") or "").strip()
-            if not url.lower().startswith("http"):
-                return self._send_json({"ok": False,
-                                        "error": "请填完整的频道页 / 播放列表地址"}, 400)
-            if any(x.get("url") == url for x in items):
-                return self._send_json({"ok": False, "error": "这个地址已经订阅过了"}, 400)
-            if len(items) >= 40:
-                return self._send_json({"ok": False, "error": "最多 40 个订阅"}, 400)
-            # 先解析一次再存：用户很容易把「单个视频的分享短链」当成频道页填进来，
-            # 存进去只会得到一个永远没有更新的订阅。
-            try:
-                probe = subs_list(url, limit=5, timeout=30)
-            except Exception:
-                probe = []
-            if not probe:
-                return self._send_json(
-                    {"ok": False,
-                     "error": "解析不到内容。请确认填的是频道主页或播放列表地址"
-                              "（单个视频的分享链接、b23.tv 短链都不行）"}, 400)
-            items.append({"url": url,
-                          "name": str(data.get("name") or "").strip(),
-                          "seen": [r[0] for r in probe][:200],
-                          "last_check": int(time.time()), "baseline": True,
-                          "added": int(time.time())})
-            subs_save(items)
-            note = ""
-            if len(probe) <= 1:
-                # 多半是把单个视频链接填进来了：自动反查作者主页，别让用户自己找
-                owner = subs_resolve_owner(url)
-                if owner and owner != url:
-                    probe2 = subs_list(owner, limit=5, timeout=35)
-                    if len(probe2) > len(probe):
-                        url = owner
-                        probe = probe2
-                        items[-1] = dict(items[-1], url=url,
-                                         seen=[r[0] for r in probe][:200],
-                                         auto_fixed=True)
-                        subs_save(items)
-                        note = "已自动改成作者主页：" + url
-                if not note:
-                    note = ("只解析到 %d 条。如果你想追某个 UP 主，"
-                            "应该填他的「视频列表」页（space.bilibili.com/数字/video），"
-                            "不是单个视频链接" % len(probe))
-            return self._send_json({"ok": True, "items": items, "note": note})
-
-        if act == "remove":
-            try:
-                idx = int(data.get("idx"))
-                items.pop(idx)
-            except Exception:
-                return self._send_json({"ok": False, "error": "下标不对"}, 400)
-            subs_save(items)
-            return self._send_json({"ok": True, "items": items})
-
-        if act == "check":
-            try:
-                idx = int(data.get("idx"))
-                item = items[idx]
-            except Exception:
-                return self._send_json({"ok": False, "error": "下标不对"}, 400)
-            fresh, item2 = subs_check_item(item)
-            items[idx] = item2
-            subs_save(items)
-            return self._send_json({"ok": True, "fresh": fresh, "item": item2,
-                                    "first_time": bool(item2.get("baseline") and not fresh)})
-
-        return self._send_json({"ok": False, "error": "未知操作"}, 400)
-
     def handle_cookie_import(self):
         """从浏览器直接读 Cookie（走 CDP，浏览器自己解密）。"""
         data = self._read_json()
@@ -6524,7 +6320,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             url = expanded
             rearranged = True
         fmt = data.get("format", "best")
-        archive = str(data.get("archive") or "").strip()   # 追更：让引擎自己跳过已下载
         fps_pref = str(data.get("fps_pref") or "")
         playlist = bool(data.get("playlist", False))
         if not url:
@@ -6769,8 +6564,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     cmd = build_cmd(url, fmt, playlist, frags, cfg_use, proxy,
                                     cookie_path, browser, dtk, dtk_title,
                                     fps_pref=fps_pref, fmt_override=fmt_override,
-                                    dtk_referer=dtk_referer, dtk_ua=dtk_ua,
-                                    archive=archive)
+                                    dtk_referer=dtk_referer, dtk_ua=dtk_ua)
                 except Exception as e:
                     self._write("[配置错误] %s\n" % e)
                     break

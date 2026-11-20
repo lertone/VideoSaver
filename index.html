@@ -5394,14 +5394,26 @@ COMPOSE_ENV_FILES=.env docker compose -p dtk -f docker/compose.yml up -d --wait 
   $("subsAddBtn").onclick = async () => {
     const url = $("subsUrl").value.trim();
     const st = $("subsStatus");
+    const btn = $("subsAddBtn");
     if (!url) { st.textContent = "先填地址"; st.className = "statusline bad"; return; }
+    // 添加时会先跑一次解析（几秒到半分钟），期间把按钮锁住，避免连点
+    st.textContent = "正在校验这个地址能不能订阅…"; st.className = "statusline busy";
+    btn.disabled = true;
     try {
       const j = await api("/api/subs", { action: "add", url, name: $("subsName").value.trim() });
-      if (!j.ok) { st.textContent = j.error || "添加失败"; st.className = "statusline bad"; return; }
+      if (!j.ok) {
+        // 解析不到内容通常是填成了单个视频链接，把原因原样显示出来
+        st.textContent = j.error || "添加失败"; st.className = "statusline bad"; return;
+      }
       $("subsUrl").value = ""; $("subsName").value = "";
-      st.textContent = "已添加"; st.className = "statusline ok";
+      st.textContent = j.note || "已添加，并记下当前这批作为基线";
+      st.className = "statusline " + (j.note ? "busy" : "ok");
       loadSubs();
-    } catch (e) { st.textContent = "添加失败：" + e; st.className = "statusline bad"; }
+    } catch (e) {
+      st.textContent = "添加失败：" + e; st.className = "statusline bad";
+    } finally {
+      btn.disabled = false;
+    }
   };
   $("subsRefreshBtn").onclick = loadSubs;
 

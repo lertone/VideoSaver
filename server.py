@@ -6090,12 +6090,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, "error": "这个地址已经订阅过了"}, 400)
             if len(items) >= 40:
                 return self._send_json({"ok": False, "error": "最多 40 个订阅"}, 400)
+            # 先解析一次再存：用户很容易把「单个视频的分享短链」当成频道页填进来，
+            # 存进去只会得到一个永远没有更新的订阅。
+            try:
+                probe = subs_list(url, limit=5, timeout=30)
+            except Exception:
+                probe = []
+            if not probe:
+                return self._send_json(
+                    {"ok": False,
+                     "error": "解析不到内容。请确认填的是频道主页或播放列表地址"
+                              "（单个视频的分享链接、b23.tv 短链都不行）"}, 400)
             items.append({"url": url,
                           "name": str(data.get("name") or "").strip(),
-                          "seen": [], "last_check": 0, "baseline": False,
+                          "seen": [r[0] for r in probe][:200],
+                          "last_check": int(time.time()), "baseline": True,
                           "added": int(time.time())})
             subs_save(items)
-            return self._send_json({"ok": True, "items": items})
+            note = ("只解析到 %d 条，如果你填的是单个视频，"
+                    "请改用频道页地址" % len(probe)) if len(probe) <= 1 else ""
+            return self._send_json({"ok": True, "items": items, "note": note})
 
         if act == "remove":
             try:
@@ -6347,7 +6361,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._write("[完成] 已是最新版本 %s\n" % old)
                 return
         except Exception as e:
-            self._write("[提示] 版本检查失败（%s），照常尝试更新…\n" % str(e)[:80])
+            hint = ""
+            try:
+                cfg_now = get_config()
+                if not (PROXIES.status(cfg_now).get("available") or []):
+                    hint = ("（当前没有可用代理，GitHub 直连在国内经常被中断。"
+                            "去 设置 → 网络 点「测一下」，确认代理软件确实在运行）")
+            except Exception:
+                pass
+            self._write("[提示] 版本检查失败（%s），照常尝试更新…%s\n"
+                        % (str(e)[:80], hint))
 
         self._write("[下载地址] %s\n" % YTDLP_RELEASE_URL)
 
@@ -6412,6 +6435,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except Exception:
                     pass
             self._write("[失败] %s\n" % str(e)[:300])
+            low = str(e).lower()
+            if any(x in low for x in ("ssl", "unexpected_eof", "handshake", "timed out",
+                                      "connection reset", "getaddrinfo")):
+                self._write("提示：这是连不上 GitHub（TLS 被中断 / 超时），不是文件损坏。\n"
+                            "国内直连下载 GitHub Release 经常这样，需要走代理：\n"
+                            "  1) 确认代理软件在运行；2) 设置 → 网络 点「测一下」；\n"
+                            "  3) 再点「检查并更新」。当前版本仍可正常使用，不受影响。\n")
             if os.path.isfile(bak) and not os.path.isfile(target):
                 try:
                     os.replace(bak, target)

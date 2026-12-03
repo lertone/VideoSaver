@@ -78,10 +78,14 @@ FEEDBACK_RETRY_SECONDS = 120
 # ---------------------------------------------------------------------------
 APP_NAME = "VideoSaver"
 APP_TITLE = "VideoSaver"
-APP_VERSION = "1.5.14"
-APP_DATE = "2026-11-20"
+APP_VERSION = "1.5.15"
+APP_DATE = "2026-12-03"
 
 CHANGELOG = [
+    {"v": "1.5.15", "date": "2026-12-03",
+     "items": [("安全", "AI 的删除、移动、清理残留改成界面确认：模型自己传 confirm=true 不再生效，"
+                       "只有你在弹窗里点「确定」才会执行。授权码一次性、5 分钟过期、参数被改动即作废。"),
+               ("修复", "AI 助手执行删除类操作时，会先显示具体要动哪些文件，而不是直接动手。")]},
     {"v": "1.5.14", "date": "2026-11-20",
      "items": [("新增", "失败自愈：选了 1080 但这条最高只有 720 时自动降一档重试；带登录信息被风控时改用游客身份再试一次。"),
                ("修复", "代理探测结果被永久缓存——启动时代理没开，之后开了也一直走直连（GitHub 更新报 SSL 中断就是这个原因）。"),
@@ -4901,6 +4905,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.handle_ai_memory()
                 if self.path == "/api/ai/config":
                     return self.handle_ai_config()
+                if self.path == "/api/ai/confirm":
+                    return self.handle_ai_confirm()
                 if self.path == "/api/ai/chat":
                     return self.handle_ai_chat()
                 if self.path == "/api/ai/job":
@@ -5975,6 +5981,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send_json({"ok": False, "error": msg}, 400)
         return self._send_json({"ok": True, "config": ai_settings(),
                                 "search": search_settings()})
+
+    def handle_ai_confirm(self):
+        """消费一次性授权码，执行被闸门挡住的高风险工具。
+
+        模型拿不到这个 token（它只在 steps 里给前端），所以只有用户
+        在界面上点「确定」才走得到这里。
+        """
+        data = self._read_json()
+        tk = str(data.get("token") or "").strip()
+        rec = _AI_CONFIRM.pop(tk, None)
+        if not rec:
+            return self._send_json({"ok": False, "error": "确认已失效或已处理"}, 400)
+        if rec.get("exp", 0) < time.time():
+            return self._send_json({"ok": False, "error": "确认超时（5 分钟），请重新发起"}, 400)
+        if _arg_fp(rec["args"]) != rec.get("fp"):
+            return self._send_json({"ok": False, "error": "参数被改动，授权作废"}, 400)
+        impl = AI_TOOL_IMPL.get(rec["tool"])
+        if not impl:
+            return self._send_json({"ok": False, "error": "工具不存在"}, 400)
+        args = dict(rec["args"])
+        args["confirm"] = True          # 走到这里才代表用户点了确认
+        try:
+            r = impl(args)
+        except Exception as e:
+            return self._send_json({"ok": False, "error": str(e)[:200]}, 500)
+        self._write("[AI] 用户确认后执行 %s\n" % rec["tool"])
+        return self._send_json({"ok": True, "result": _summarize_result(rec["tool"], r),
+                                "raw": r if isinstance(r, dict) else {}})
 
     def handle_ai_chat(self):
         data = self._read_json()
@@ -8924,6 +8958,38 @@ AI_TOOL_IMPL = {"list_files": _t_list_files, "search_files": _t_search_files,
 
 
 
+# ── AI 高风险操作的授权闸门 ──
+# 以前只检查模型自己传的 args["confirm"]：模型想删就直接传 true，
+# 等于模型给自己开授权。现在改成一次性授权码，只有界面上点「确定」才会生成，
+# 模型拿不到码，也就无法自己执行破坏性操作。
+AI_GATED = {"delete_files", "move_files", "clean_residue"}
+_AI_CONFIRM = {}
+
+
+def _arg_fp(args):
+    import hashlib as _h
+    return _h.sha256(json.dumps(args, sort_keys=True, ensure_ascii=False)
+                     .encode("utf-8")).hexdigest()[:16]
+
+
+def _preview_of(name, args):
+    """给界面看的「即将发生什么」，不用模型转述。"""
+    if name == "delete_files":
+        raw = args.get("names")
+        items = list(raw) if isinstance(raw, (list, tuple)) else ([raw] if raw else [])
+        return {"kind": "删除到回收站", "count": len(items),
+                "targets": [str(x)[:80] for x in items[:20]],
+                "src_dir": str(args.get("src_dir") or "")}
+    if name == "move_files":
+        raw = args.get("names")
+        items = list(raw) if isinstance(raw, (list, tuple)) else ([raw] if raw else [])
+        return {"kind": "移动到其它目录", "count": len(items),
+                "targets": [str(x)[:80] for x in items[:20]],
+                "dest": str(args.get("dest") or "")}
+    if name == "clean_residue":
+        return {"kind": "清理残留文件", "count": 0, "targets": []}
+    return {"kind": name, "count": 0, "targets": []}
+
 def _p(**kw):
     return {"type": "object", "properties": kw, "additionalProperties": False}
 
@@ -9251,6 +9317,18 @@ def ai_chat(messages, job=None):
             t1 = time.time()
             if not impl:
                 result = {"ok": False, "error": "未知工具 " + name}
+            elif name in AI_GATED:
+                # 不执行，生成一次性授权码；只有用户在前端点确定才会被消费
+                _now = time.time()
+                for _k in [k for k, v in _AI_CONFIRM.items() if v.get("exp", 0) < _now]:
+                    _AI_CONFIRM.pop(_k, None)
+                _tk = secrets.token_urlsafe(12)
+                _AI_CONFIRM[_tk] = {"tool": name, "args": dict(args),
+                                    "fp": _arg_fp(args), "exp": _now + 300}
+                result = {"ok": False, "need_confirm": True, "token": _tk,
+                          "preview": _preview_of(name, args),
+                          "hint": "已生成确认请求，等用户在界面上批准后才会执行。"
+                                  "不要自己传 confirm=true，那样不会生效。"}
             else:
                 try:
                     result = impl(args)
@@ -9274,6 +9352,10 @@ def ai_chat(messages, job=None):
                     "ok": result.get("ok", True) if isinstance(result, dict) else True,
                     "result": _summarize_result(name, result), "ms": spent,
                     "step": len(steps) + 1}
+            if isinstance(result, dict) and result.get("need_confirm"):
+                step["need_confirm"] = True
+                step["token"] = result.get("token")
+                step["preview"] = result.get("preview")
             steps.append(step)
             if job is not None:
                 job["steps"] = list(steps)

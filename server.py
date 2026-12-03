@@ -78,10 +78,14 @@ FEEDBACK_RETRY_SECONDS = 120
 # ---------------------------------------------------------------------------
 APP_NAME = "VideoSaver"
 APP_TITLE = "VideoSaver"
-APP_VERSION = "1.5.15"
+APP_VERSION = "1.5.16"
 APP_DATE = "2026-12-03"
 
 CHANGELOG = [
+    {"v": "1.5.16", "date": "2026-12-03",
+     "items": [("安全", "配置里的 API Key、SMTP 密码、搜索 Key 改用 Windows DPAPI 加密存储（绑定当前系统账户）。"
+                       "明文不再落盘，备份软件和日志捞不到；已有配置启动时自动迁移，不用重填。"),
+               ("说明", "非 Windows 平台暂时保持明文（Keychain / Secret Service 要额外依赖），设置页仍会提示。")]},
     {"v": "1.5.15", "date": "2026-12-03",
      "items": [("安全", "AI 的删除、移动、清理残留改成界面确认：模型自己传 confirm=true 不再生效，"
                        "只有你在弹窗里点「确定」才会执行。授权码一次性、5 分钟过期、参数被改动即作废。"),
@@ -454,6 +458,123 @@ def _data_dir():
 
 DATA_DIR = _data_dir()
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+
+# ───────────── 凭据加密（Windows DPAPI）─────────────
+# 明文 JSON 里的 api_key / SMTP 密码 / 搜索 Key，任何能读文件的程序、
+# 备份软件、误发的日志都能捞走。Windows 上改用 DPAPI（绑定当前用户账户），
+# 用 ctypes 直调 crypt32，不引入 pywin32 依赖。
+# 非 Windows 平台先保持明文（Linux Secret Service / macOS Keychain 要额外依赖）。
+SECRET_PREFIX = "dpapi:"
+_SECRET_FIELDS = (
+    ("ai", "api_key"),
+    ("douyin", "api_key"),
+    ("douyin", "tikhub_key"),
+    ("smtp", "password"),
+    ("search", "api_key"),
+)
+
+
+def _dpapi(data, protect):
+    """调 Windows DPAPI 加/解密一段字节。失败抛异常，由调用方降级。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    buf = ctypes.create_string_buffer(data, max(1, len(data)))
+    src = BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    dst = BLOB()
+    c32 = ctypes.windll.crypt32
+    if protect:
+        ok = c32.CryptProtectData(ctypes.byref(src), None, None, None, None, 0,
+                                  ctypes.byref(dst))
+    else:
+        desc = ctypes.c_wchar_p()
+        ok = c32.CryptUnprotectData(ctypes.byref(src), ctypes.byref(desc), None,
+                                    None, None, 0, ctypes.byref(dst))
+    if not ok:
+        raise OSError("DPAPI 调用失败")
+    try:
+        return ctypes.string_at(dst.pbData, dst.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(dst.pbData)
+
+
+def _secret_set(v):
+    """明文 → dpapi:base64。已经封过、空值、非 Windows 都原样返回。"""
+    s = str(v or "")
+    if not s or s.startswith(SECRET_PREFIX) or os.name != "nt":
+        return s
+    try:
+        return SECRET_PREFIX + base64.b64encode(_dpapi(s.encode("utf-8"), True)).decode()
+    except Exception:
+        return s
+
+
+def _secret_get(v):
+    """dpapi:base64 → 明文。解不开返回空串，宁可让用户重填也不要把密文当 Key 用。"""
+    s = str(v or "")
+    if not s.startswith(SECRET_PREFIX):
+        return s
+    if os.name != "nt":
+        return ""
+    try:
+        raw = base64.b64decode(s[len(SECRET_PREFIX):])
+        return _dpapi(raw, False).decode("utf-8")
+    except Exception:
+        return ""
+
+
+def _each_secret(cfg, fn):
+    """对配置里所有敏感字段套一次 fn（就地修改并返回）。"""
+    ai = cfg.get("ai") or {}
+    if ai.get("api_key"):
+        ai["api_key"] = fn(ai["api_key"])
+    for prof in (ai.get("profiles") or []):
+        if isinstance(prof, dict) and prof.get("api_key"):
+            prof["api_key"] = fn(prof["api_key"])
+    for sect, key in _SECRET_FIELDS:
+        sec = cfg.get(sect)
+        if isinstance(sec, dict) and sec.get(key):
+            sec[key] = fn(sec[key])
+    return cfg
+
+
+def _has_plain_secret(cfg):
+    """文件里是否还有未加密的凭据（用来决定要不要迁移）。"""
+    found = []
+
+    def mark(v):
+        found.append(str(v))
+        return v
+
+    _each_secret(copy.deepcopy(cfg), mark)
+    return any(v and not str(v).startswith(SECRET_PREFIX) for v in found)
+
+
+def _migrate_secrets():
+    """启动时把历史遗留的明文凭据静默加密一次。"""
+    if os.name != "nt":
+        return
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return
+    if not isinstance(raw, dict) or not _has_plain_secret(raw):
+        return
+    sealed = _each_secret(copy.deepcopy(raw), _secret_set)
+    try:
+        tmp = CONFIG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(sealed, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_FILE)
+        print("[凭据] 已把明文密钥迁移为 DPAPI 加密", flush=True)
+    except Exception as e:
+        print("[凭据] 迁移失败：%s" % e, flush=True)
+
 COOKIE_DIR = os.path.join(DATA_DIR, "cookies")
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 RUNTIME_FILE = os.path.join(DATA_DIR, "runtime.json")
@@ -2398,6 +2519,7 @@ def load_config():
     except Exception:
         pass
     cfg = _deep_merge(DEFAULT_CONFIG, data)
+    cfg = _each_secret(cfg, _secret_get)     # 文件里存的是密文，这里还原
     dd = cfg.get("download_dir")
     cfg["download_dir"] = os.path.abspath(dd) if isinstance(dd, str) and dd.strip() else os.path.abspath(
         DEFAULT_CONFIG["download_dir"]
@@ -2474,8 +2596,9 @@ def write_config(patch):
     y["extra_args"] = extra
 
     try:
+        sealed = _each_secret(copy.deepcopy(merged), _secret_set)
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(merged, f, ensure_ascii=False, indent=2)
+            json.dump(sealed, f, ensure_ascii=False, indent=2)
     except Exception as e:
         return False, "写入 config.json 失败：" + str(e)
     # 任何改保存路径的入口都自动记进「常用路径」，前端折叠列表直接用
@@ -2491,6 +2614,7 @@ def write_config(patch):
 
 CONFIG = load_config()
 os.makedirs(CONFIG["download_dir"], exist_ok=True)
+_migrate_secrets()
 
 
 def find_js_runtime():
